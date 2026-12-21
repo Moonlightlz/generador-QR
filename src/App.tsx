@@ -2,14 +2,22 @@ import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Download, Trash2, Image as ImageIcon, AlertTriangle, History, X,
   Bookmark, BookmarkCheck, Copy, Check, MonitorDown, ShieldCheck, RotateCcw,
+  QrCode, Barcode,
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import {
   renderQRCanvas, renderQRSvg, checkScannability, isValidHex,
   type QRDesign, type ModuleStyle, type GradientDirection, type LogoPosition, type ECLevel,
 } from './lib/qr';
+import {
+  renderBarcodeCanvas, renderBarcodeSvg, validateBarcode, BARCODE_FORMATS,
+  type BarcodeDesign, type BarcodeFormat,
+} from './lib/barcode';
 import { buildPayload, DEFAULT_CONTENT, type ContentType, type ContentState } from './lib/payloads';
 import ContentForm from './components/ContentForm';
+import BarcodeForm from './components/BarcodeForm';
+
+type Symbology = 'qr' | 'barcode';
 
 interface HistoryItem {
   id: string;
@@ -19,6 +27,9 @@ interface HistoryItem {
   contentType: ContentType;
   content: ContentState;
   design: Omit<QRDesign, 'content'>;
+  /** Absent on entries saved before barcodes existed: those are always QR. */
+  symbology?: Symbology;
+  barcode?: Omit<BarcodeDesign, 'colorStart' | 'colorEnd' | 'useGradient' | 'gradientDirection' | 'bgColor' | 'bgTransparent'>;
 }
 
 interface BeforeInstallPromptEvent extends Event {
@@ -33,6 +44,9 @@ const EXPORT_SIZES = [512, 1024, 2048, 4096] as const;
 const btnCls =
   'px-5 py-3 md:py-2 text-sm md:text-base font-bold border-2 border-neutral-900 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] uppercase flex items-center justify-center gap-2 transition-transform active:translate-y-1 active:shadow-none hover:-translate-y-0.5 hover:shadow-[6px_6px_0px_0px_rgba(0,0,0,1)] disabled:opacity-50 disabled:shadow-none disabled:translate-y-1 disabled:cursor-not-allowed';
 
+const sliderCls =
+  'w-full accent-neutral-900 h-2 bg-neutral-200 rounded-none appearance-none [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-6 [&::-webkit-slider-thumb]:bg-blue-600 [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-neutral-900';
+
 function loadHistory(): HistoryItem[] {
   try {
     const saved = localStorage.getItem(HISTORY_KEY);
@@ -43,9 +57,20 @@ function loadHistory(): HistoryItem[] {
 }
 
 export default function App() {
+  // Symbology
+  const [symbology, setSymbology] = useState<Symbology>('qr');
+  const isQR = symbology === 'qr';
+
   // Content
   const [contentType, setContentType] = useState<ContentType>('url');
   const [content, setContent] = useState<ContentState>(DEFAULT_CONTENT);
+
+  // Barcode
+  const [barcodeFormat, setBarcodeFormat] = useState<BarcodeFormat>('code128');
+  const [barcodeValue, setBarcodeValue] = useState('');
+  const [barMargin, setBarMargin] = useState(10);
+  const [barHeightPct, setBarHeightPct] = useState(35);
+  const [showBarcodeText, setShowBarcodeText] = useState(true);
 
   // Design
   const [moduleStyle, setModuleStyle] = useState<ModuleStyle>('square');
@@ -94,29 +119,56 @@ export default function App() {
     };
   }, []);
 
-  const payload = useMemo(() => buildPayload(contentType, content), [contentType, content]);
-
-  const design = useMemo<QRDesign>(() => ({
-    content: payload,
-    ecLevel,
-    margin,
-    moduleStyle,
+  const colors = useMemo(() => ({
     colorStart: isValidHex(colorStart) ? colorStart : '#000000',
     colorEnd: isValidHex(colorEnd) ? colorEnd : '#3b82f6',
     useGradient,
     gradientDirection,
     bgColor: isValidHex(bgColor) ? bgColor : '#ffffff',
     bgTransparent,
+  }), [colorStart, colorEnd, useGradient, gradientDirection, bgColor, bgTransparent]);
+
+  const qrPayload = useMemo(() => buildPayload(contentType, content), [contentType, content]);
+
+  const design = useMemo<QRDesign>(() => ({
+    content: qrPayload,
+    ecLevel,
+    margin,
+    moduleStyle,
+    ...colors,
     logoSrc,
     logoPosition,
     logoSizePct,
-  }), [payload, ecLevel, margin, moduleStyle, colorStart, colorEnd, useGradient, gradientDirection, bgColor, bgTransparent, logoSrc, logoPosition, logoSizePct]);
+  }), [qrPayload, ecLevel, margin, moduleStyle, colors, logoSrc, logoPosition, logoSizePct]);
 
-  const scan = useMemo(() => checkScannability(design), [design]);
+  const barcodeDesign = useMemo<BarcodeDesign>(() => ({
+    value: barcodeValue.trim(),
+    format: barcodeFormat,
+    margin: barMargin,
+    barHeightPct,
+    showText: showBarcodeText,
+    ...colors,
+  }), [barcodeValue, barcodeFormat, barMargin, barHeightPct, showBarcodeText, colors]);
+
+  /** What actually gets encoded, whichever symbology is active. */
+  const payload = isQR ? qrPayload : barcodeDesign.value;
+
+  const barcodeError = useMemo(
+    () => (isQR || !barcodeDesign.value ? null : validateBarcode(barcodeDesign.value, barcodeDesign.format)),
+    [isQR, barcodeDesign.value, barcodeDesign.format],
+  );
+
+  const scan = useMemo(() => checkScannability(colors), [colors]);
 
   useEffect(() => {
     setHasSavedCurrent(false);
-  }, [design]);
+  }, [design, barcodeDesign, symbology]);
+
+  /** Renders the active symbology at `px` wide. Both paths are pure functions of the design. */
+  const renderCanvas = useCallback(
+    async (px: number) => (isQR ? renderQRCanvas(design, px) : renderBarcodeCanvas(barcodeDesign, px)),
+    [isQR, design, barcodeDesign],
+  );
 
   useEffect(() => {
     if (!payload) {
@@ -129,14 +181,20 @@ export default function App() {
     setIsGenerating(true);
     const timer = setTimeout(async () => {
       try {
-        const canvas = await renderQRCanvas(design, 800);
+        const canvas = await renderCanvas(800);
         if (!cancelled) {
           setQrDataUrl(canvas.toDataURL('image/png'));
           setRenderError(null);
         }
       } catch (err) {
-        console.error('Error generating QR code', err);
-        if (!cancelled) setRenderError('El contenido es demasiado largo para un código QR. Acórtalo o baja el nivel de corrección.');
+        console.error('Error generating code', err);
+        if (!cancelled) {
+          setRenderError(
+            isQR
+              ? 'El contenido es demasiado largo para un código QR. Acórtalo o baja el nivel de corrección.'
+              : barcodeError ?? 'No se pudo generar el código de barras.',
+          );
+        }
       } finally {
         if (!cancelled) setIsGenerating(false);
       }
@@ -145,7 +203,7 @@ export default function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [design, payload]);
+  }, [renderCanvas, payload, isQR, barcodeError]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -173,18 +231,18 @@ export default function App() {
   const handleDownload = useCallback(async () => {
     if (!payload || renderError) return;
     const stamp = new Date().toISOString().slice(0, 10);
-    const base = `qr-${contentType}-${stamp}`;
+    const base = isQR ? `qr-${contentType}-${stamp}` : `barcode-${barcodeFormat}-${stamp}`;
     try {
       if (exportFormat === 'svg') {
-        const svg = renderQRSvg(design, exportSize);
+        const svg = isQR ? renderQRSvg(design, exportSize) : renderBarcodeSvg(barcodeDesign, exportSize);
         downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), `${base}.svg`);
         return;
       }
       // JPEG has no alpha channel: flatten onto the background color
-      const d = exportFormat === 'jpeg' && design.bgTransparent
-        ? { ...design, bgTransparent: false }
-        : design;
-      const canvas = await renderQRCanvas(d, exportSize);
+      const flatten = exportFormat === 'jpeg' && bgTransparent;
+      const canvas = isQR
+        ? await renderQRCanvas(flatten ? { ...design, bgTransparent: false } : design, exportSize)
+        : renderBarcodeCanvas(flatten ? { ...barcodeDesign, bgTransparent: false } : barcodeDesign, exportSize);
       const mime = exportFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
       canvas.toBlob(
         (blob) => blob && downloadBlob(blob, `${base}.${exportFormat}`),
@@ -192,23 +250,23 @@ export default function App() {
         exportFormat === 'jpeg' ? 0.92 : undefined,
       );
     } catch (err) {
-      console.error('Error exporting QR code', err);
+      console.error('Error exporting code', err);
     }
-  }, [payload, renderError, design, exportFormat, exportSize, contentType]);
+  }, [payload, renderError, isQR, design, barcodeDesign, bgTransparent, exportFormat, exportSize, contentType, barcodeFormat]);
 
   const handleCopy = useCallback(async () => {
     if (!payload || renderError) return;
     try {
-      const canvas = await renderQRCanvas(design, 1024);
+      const canvas = await renderCanvas(1024);
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
       if (!blob) return;
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch (err) {
-      console.error('Error copying QR code', err);
+      console.error('Error copying code', err);
     }
-  }, [payload, renderError, design]);
+  }, [payload, renderError, renderCanvas]);
 
   const persistHistory = (items: HistoryItem[]) => {
     setHistory(items);
@@ -222,7 +280,7 @@ export default function App() {
   const handleSaveToHistory = async () => {
     if (!payload || hasSavedCurrent || renderError) return;
     try {
-      const thumbCanvas = await renderQRCanvas(design, 240);
+      const thumbCanvas = await renderCanvas(240);
       const { content: _content, ...designRest } = design;
       const newItem: HistoryItem = {
         id: Date.now().toString(),
@@ -232,6 +290,14 @@ export default function App() {
         contentType,
         content,
         design: designRest,
+        symbology,
+        barcode: {
+          value: barcodeDesign.value,
+          format: barcodeDesign.format,
+          margin: barcodeDesign.margin,
+          barHeightPct: barcodeDesign.barHeightPct,
+          showText: barcodeDesign.showText,
+        },
       };
       persistHistory([newItem, ...history].slice(0, MAX_HISTORY));
       setHasSavedCurrent(true);
@@ -241,6 +307,14 @@ export default function App() {
   };
 
   const restoreHistoryItem = (item: HistoryItem) => {
+    setSymbology(item.symbology ?? 'qr');
+    if (item.barcode) {
+      setBarcodeFormat(item.barcode.format);
+      setBarcodeValue(item.barcode.value);
+      setBarMargin(item.barcode.margin);
+      setBarHeightPct(item.barcode.barHeightPct);
+      setShowBarcodeText(item.barcode.showText);
+    }
     setContentType(item.contentType);
     setContent(item.content);
     setModuleStyle(item.design.moduleStyle);
@@ -296,14 +370,51 @@ export default function App() {
           {/* Left column: content + design controls */}
           <div className="lg:col-span-5 flex flex-col gap-6">
 
-            <ContentForm
-              type={contentType}
-              content={content}
-              onTypeChange={setContentType}
-              onContentChange={setContent}
-            />
+            {/* Symbology Card */}
+            <section className="bg-white border-2 border-neutral-900 p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)]">
+              <div className="flex items-center gap-2 mb-4">
+                <div className="w-3 h-3 bg-blue-600 rounded-full shrink-0"></div>
+                <h2 className="text-xs font-black uppercase tracking-widest">Tipo de código</h2>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                {([
+                  ['qr', 'Código QR', QrCode],
+                  ['barcode', 'Código de barras', Barcode],
+                ] as [Symbology, string, typeof QrCode][]).map(([sym, label, Icon]) => (
+                  <button
+                    key={sym}
+                    onClick={() => setSymbology(sym)}
+                    className={cn(
+                      'py-4 border-2 border-neutral-900 font-mono text-[10px] font-black uppercase tracking-widest flex flex-col items-center gap-2 transition-colors',
+                      symbology === sym ? 'bg-neutral-900 text-white' : 'bg-white text-neutral-500 hover:bg-neutral-50',
+                    )}
+                  >
+                    <Icon className="h-6 w-6" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </section>
+
+            {isQR ? (
+              <ContentForm
+                type={contentType}
+                content={content}
+                onTypeChange={setContentType}
+                onContentChange={setContent}
+              />
+            ) : (
+              <BarcodeForm
+                format={barcodeFormat}
+                value={barcodeValue}
+                error={barcodeError}
+                onFormatChange={setBarcodeFormat}
+                onValueChange={setBarcodeValue}
+              />
+            )}
 
             {/* Style Card */}
+            {isQR && (
             <section className="bg-white border-2 border-neutral-900 p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)]">
               <div className="flex items-center gap-2 mb-4">
                 <div className="w-3 h-3 bg-blue-600 rounded-full shrink-0"></div>
@@ -341,13 +452,14 @@ export default function App() {
                 ))}
               </div>
             </section>
+            )}
 
             {/* Color Card */}
             <section className="bg-white border-2 border-neutral-900 p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)]">
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between mb-4 gap-4">
                 <div className="flex items-center gap-2">
                   <div className="w-3 h-3 bg-blue-600 rounded-full shrink-0"></div>
-                  <h2 className="text-xs font-black uppercase tracking-widest">Color del QR</h2>
+                  <h2 className="text-xs font-black uppercase tracking-widest">{isQR ? 'Color del QR' : 'Color de las barras'}</h2>
                 </div>
                 <div className="flex border-2 border-neutral-900 bg-neutral-100">
                   <button
@@ -421,14 +533,15 @@ export default function App() {
                   <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
                   <p className="text-xs font-bold text-amber-800">
                     {scan.inverted
-                      ? 'El color del QR es más claro que el fondo. Muchos lectores no escanean códigos invertidos.'
-                      : 'Poco contraste entre el QR y el fondo. Puede que algunos lectores no lo escaneen.'}
+                      ? `El color ${isQR ? 'del QR' : 'de las barras'} es más claro que el fondo. Muchos lectores no escanean códigos invertidos.`
+                      : `Poco contraste entre el código y el fondo. Puede que algunos lectores no lo escaneen.`}
                   </p>
                 </div>
               )}
             </section>
 
             {/* Logo Card */}
+            {isQR && (
             <section className="bg-blue-50/50 border-2 border-neutral-900 p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)]">
               <div className="flex items-center gap-2 mb-4">
                 <div className="w-3 h-3 bg-neutral-900 rounded-full shrink-0"></div>
@@ -521,6 +634,7 @@ export default function App() {
               <input type="file" ref={fileInputRef} onChange={handleFileChange}
                 accept="image/png, image/jpeg, image/svg+xml" className="hidden" />
             </section>
+            )}
 
             {/* Advanced Card */}
             <section className="bg-white border-2 border-neutral-900 p-6 shadow-[6px_6px_0px_0px_rgba(0,0,0,1)]">
@@ -528,33 +642,71 @@ export default function App() {
                 <div className="w-3 h-3 bg-blue-600 rounded-full shrink-0"></div>
                 <h2 className="text-xs font-black uppercase tracking-widest">Avanzado</h2>
               </div>
-              <div className="mb-5">
-                <label className="block text-[10px] font-black text-neutral-400 mb-2 uppercase tracking-widest">Corrección de errores</label>
-                <div className="grid grid-cols-4 gap-2">
-                  {([['L', '7%'], ['M', '15%'], ['Q', '25%'], ['H', '30%']] as [ECLevel, string][]).map(([level, pct]) => (
-                    <button
-                      key={level}
-                      onClick={() => setEcLevel(level)}
-                      className={cn('py-2 font-mono text-[10px] font-black uppercase border-2 transition-colors flex flex-col items-center', ecLevel === level ? 'border-neutral-900 bg-neutral-900 text-white' : 'border-neutral-900 bg-white text-neutral-500 hover:bg-neutral-50')}
-                    >
-                      <span className="text-sm">{level}</span>
-                      <span className="opacity-60">{pct}</span>
-                    </button>
-                  ))}
-                </div>
-                <p className="mt-2 text-[10px] font-bold text-neutral-400 uppercase tracking-wide">Mayor nivel = más resistente a daños, pero más denso</p>
-              </div>
-              <div>
-                <div className="flex justify-between items-center mb-3">
-                  <label className="text-[10px] font-black text-neutral-400 uppercase tracking-widest">Margen (zona blanca)</label>
-                  <span className="text-[10px] font-black text-neutral-900 bg-neutral-100 px-2 py-1 border-2 border-neutral-900">{margin}</span>
-                </div>
-                <input
-                  type="range" min="0" max="8" value={margin}
-                  onChange={(e) => setMargin(parseInt(e.target.value))}
-                  className="w-full accent-neutral-900 h-2 bg-neutral-200 rounded-none appearance-none [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-6 [&::-webkit-slider-thumb]:bg-blue-600 [&::-webkit-slider-thumb]:cursor-pointer [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-neutral-900"
-                />
-              </div>
+
+              {isQR ? (
+                <>
+                  <div className="mb-5">
+                    <label className="block text-[10px] font-black text-neutral-400 mb-2 uppercase tracking-widest">Corrección de errores</label>
+                    <div className="grid grid-cols-4 gap-2">
+                      {([['L', '7%'], ['M', '15%'], ['Q', '25%'], ['H', '30%']] as [ECLevel, string][]).map(([level, pct]) => (
+                        <button
+                          key={level}
+                          onClick={() => setEcLevel(level)}
+                          className={cn('py-2 font-mono text-[10px] font-black uppercase border-2 transition-colors flex flex-col items-center', ecLevel === level ? 'border-neutral-900 bg-neutral-900 text-white' : 'border-neutral-900 bg-white text-neutral-500 hover:bg-neutral-50')}
+                        >
+                          <span className="text-sm">{level}</span>
+                          <span className="opacity-60">{pct}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <p className="mt-2 text-[10px] font-bold text-neutral-400 uppercase tracking-wide">Mayor nivel = más resistente a daños, pero más denso</p>
+                  </div>
+                  <div>
+                    <div className="flex justify-between items-center mb-3">
+                      <label className="text-[10px] font-black text-neutral-400 uppercase tracking-widest">Margen (zona blanca)</label>
+                      <span className="text-[10px] font-black text-neutral-900 bg-neutral-100 px-2 py-1 border-2 border-neutral-900">{margin}</span>
+                    </div>
+                    <input
+                      type="range" min="0" max="8" value={margin}
+                      onChange={(e) => setMargin(parseInt(e.target.value))}
+                      className={sliderCls}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mb-5">
+                    <div className="flex justify-between items-center mb-3">
+                      <label className="text-[10px] font-black text-neutral-400 uppercase tracking-widest">Alto de las barras</label>
+                      <span className="text-[10px] font-black text-neutral-900 bg-neutral-100 px-2 py-1 border-2 border-neutral-900">{barHeightPct}%</span>
+                    </div>
+                    <input
+                      type="range" min="15" max="70" value={barHeightPct}
+                      onChange={(e) => setBarHeightPct(parseInt(e.target.value))}
+                      className={sliderCls}
+                    />
+                  </div>
+                  <div className="mb-5">
+                    <div className="flex justify-between items-center mb-3">
+                      <label className="text-[10px] font-black text-neutral-400 uppercase tracking-widest">Zona muda (margen)</label>
+                      <span className="text-[10px] font-black text-neutral-900 bg-neutral-100 px-2 py-1 border-2 border-neutral-900">{barMargin}</span>
+                    </div>
+                    <input
+                      type="range" min="4" max="20" value={barMargin}
+                      onChange={(e) => setBarMargin(parseInt(e.target.value))}
+                      className={sliderCls}
+                    />
+                    {barMargin < 10 && (
+                      <p className="mt-2 text-[10px] font-bold text-amber-700 uppercase tracking-wide">Los lectores 1D necesitan al menos 10 módulos de margen a cada lado</p>
+                    )}
+                  </div>
+                  <label className="flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-neutral-600 cursor-pointer">
+                    <input type="checkbox" checked={showBarcodeText} onChange={(e) => setShowBarcodeText(e.target.checked)}
+                      className="w-4 h-4 accent-neutral-900" />
+                    Mostrar el número debajo
+                  </label>
+                </>
+              )}
             </section>
           </div>
 
@@ -569,7 +721,7 @@ export default function App() {
                 <div className="bg-white w-full h-full flex items-center justify-center p-1 relative z-10">
                   <img
                     src={qrDataUrl}
-                    alt="Código QR Generado"
+                    alt={isQR ? 'Código QR generado' : 'Código de barras generado'}
                     className={cn('w-full h-full object-contain transition-opacity duration-200', isGenerating ? 'opacity-50' : 'opacity-100')}
                   />
                   {isGenerating && (
@@ -675,12 +827,16 @@ export default function App() {
                 <p className="font-bold text-neutral-900 text-sm">{payload.length} caracteres</p>
               </div>
               <div className="text-center flex-1">
-                <p className="text-[10px] font-black uppercase tracking-widest text-neutral-400 border-b border-neutral-200 pb-1 mb-2">Corrección</p>
-                <p className="font-bold text-blue-600 text-sm">Nivel {ecLevel}</p>
+                <p className="text-[10px] font-black uppercase tracking-widest text-neutral-400 border-b border-neutral-200 pb-1 mb-2">
+                  {isQR ? 'Corrección' : 'Simbología'}
+                </p>
+                <p className="font-bold text-blue-600 text-sm">
+                  {isQR ? `Nivel ${ecLevel}` : BARCODE_FORMATS.find((f) => f.format === barcodeFormat)!.label}
+                </p>
               </div>
               <div className="text-center flex-1">
                 <p className="text-[10px] font-black uppercase tracking-widest text-neutral-400 border-b border-neutral-200 pb-1 mb-2">Tipo</p>
-                <p className="font-bold text-neutral-900 text-sm uppercase">{contentType}</p>
+                <p className="font-bold text-neutral-900 text-sm uppercase">{isQR ? contentType : 'Barras'}</p>
               </div>
             </div>
           </section>

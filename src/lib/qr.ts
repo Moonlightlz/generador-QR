@@ -288,8 +288,17 @@ export interface ScanCheck {
   ratio: number;
 }
 
+/** The colour subset any symbology shares — QR modules or barcode bars. */
+export interface ColorSpec {
+  colorStart: string;
+  colorEnd: string;
+  useGradient: boolean;
+  bgColor: string;
+  bgTransparent: boolean;
+}
+
 /** Checks foreground/background contrast. Scanners need dark modules on a light background. */
-export function checkScannability(design: QRDesign): ScanCheck {
+export function checkScannability(design: ColorSpec): ScanCheck {
   const bgLum = design.bgTransparent ? 1 : luminance(design.bgColor);
   // Worst case for gradients: the lighter endpoint
   const fgLum = design.useGradient
